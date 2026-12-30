@@ -174,6 +174,13 @@ Finally, open **Seerr** at `https://seerr.<tailnet>.ts.net/`, sign in with your 
 - **Settings → Services**: add Radarr (hostname `radarr`, port `7878`) and Sonarr (hostname `sonarr`, port `8989`) with their API keys from `.env.docker`, and leave **Base URL empty** — the *arrs serve at root. A wrong Base URL is the quiet failure here: the *arrs answer any unknown path with their web page as HTTP 200, so it stays invisible until a request fails. `verify-stack.sh` (**Seerr wiring**) proves the finished link.
 - **Settings → Users**: for every family member, edit user → grant **Auto-Request**. That's what turns a Plex Watchlist addition into an automatic Radarr/Sonarr request. (This one is per-Plex-user and has no API equivalent.)
 
+**Outbound proxy.** `bootstrap.py` points Radarr, Sonarr and Lidarr at Gluetun's HTTP proxy (it skips the step, and says so, if the running Gluetun does not have `HTTPPROXY=on`; re-run just that step with `python3 scripts/bootstrap.py --only egress`). Bazarr and Seerr keep the setting in files they own, so set it in each UI:
+
+- **Bazarr → Settings → General → Proxy**: Type `HTTP(S)`, Hostname `gluetun`, Port `8888`, no username/password. **Ignored Addresses**: keep `localhost` and `127.0.0.1`, add `sonarr`, `radarr`, `plex`. Save.
+- **Seerr → Settings → Network → HTTP(S) Proxy**: enable, Hostname `gluetun`, Port `8888`, SSL off, no credentials, **Bypass Proxy for Local Addresses** on, and **Proxy Ignored Addresses** set to `radarr,sonarr,lidarr,plex,*.plex.direct`. Save, then `docker restart seerr` — Seerr reads proxy settings only at start. The `*.plex.direct` entry is not optional: Seerr addresses Plex by a `plex.direct` name, and its "local addresses" option does not cover hostnames, so without it Plex sync and sign-in are sent to Mullvad and fail.
+
+`verify-stack.sh` (**Egress**) reads all five settings back. It is the only thing that notices if one is later cleared — the app just returns to the home IP and carries on. See [decisions.md](decisions.md).
+
 Tautulli's first-run wizard is pre-seeded by `bootstrap.py` — just open `https://tautulli.<tailnet>.ts.net/` and it's already bound to the Plex server with full history access. `bootstrap.py` mints Tautulli a Plex token of its own through plex.tv's PIN flow; if that step printed a warning, press **Settings → Plex Media Server → Fetch Token** once. Do **not** paste the server's `PlexOnlineToken` in — that makes plex.tv report the server as Tautulli's version and every Plex app then refuses it as "Server is Outdated" ([troubleshooting.md](troubleshooting.md#the-plex-app-says-server-is-outdated)).
 
 ### Profilarr first-run

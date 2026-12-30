@@ -37,6 +37,12 @@
 #   downloaders  — gluetun, sabnzbd, prowlarr. SAB and Prowlarr share
 #                  gluetun's netns so all their outbound traffic exits via
 #                  Mullvad with a kill-switch. Only gluetun publishes ports.
+#   egress       — gluetun, bazarr, seerr. Exists only so Bazarr and Seerr
+#                  can reach gluetun's HTTP proxy (:8888) without joining
+#                  downloaders. `internal: true` — it carries no route
+#                  out, so it can only ever be a path TO the proxy. The
+#                  *arrs already share downloaders with gluetun and use
+#                  the proxy from there. See "GLUETUN" below.
 #   frontend     — plex, seerr, tautulli, bazarr, coach. Family-facing
 #                  services.
 #   automation   — sonarr, radarr, lidarr, bazarr, profilarr, seerr. The
@@ -142,6 +148,16 @@ networks:
   automation:
     name: automation
     driver: bridge
+  # Path to gluetun's HTTP proxy for the two proxied apps that are not on
+  # downloaders (bazarr, seerr). `internal: true` is deliberate and unlike
+  # `ai`/`cloud`: nothing needs to leave through this bridge — the whole point
+  # is that outbound goes via gluetun:8888 — and an internal network gets no
+  # default route, so joining it cannot change which bridge gluetun, bazarr or
+  # seerr use as their gateway, or how gluetun's published ports are reached.
+  egress:
+    name: egress
+    driver: bridge
+    internal: true
   # Local-inference plane. Join a container here and point it at
   # http://ollama:11434 — see the commented example below `ollama`.
   # Not `internal: true` — `ollama pull` has to reach registry.ollama.ai.
@@ -167,6 +183,17 @@ services:
   # Gluetun publishes SAB's 8080 and Prowlarr's 9696 on the host. Those
   # services remove their own `ports:` because they share gluetun's netns
   # (network_mode: "service:gluetun") and can't publish ports independently.
+  #
+  # It is also the HTTP proxy (:8888) that Radarr, Sonarr, Lidarr, Bazarr and
+  # Seerr send their outbound requests through, so metadata lookups, subtitle
+  # downloads and update checks leave from Mullvad rather than the home IP.
+  # THAT IS A WEAKER GUARANTEE THAN THE ONE ABOVE. SAB and Prowlarr live in
+  # this netns and physically cannot bypass the tunnel; the five proxied apps
+  # keep their own bridges and merely have an application setting that points
+  # here. Clear the setting and the app goes back to the home IP without a
+  # word. The settings live in each app (the *arrs: bootstrap.py --only egress;
+  # Bazarr and Seerr: by hand, docs/deployment.md) and verify-stack.sh's
+  # "Egress" section is the only guard. See docs/decisions.md.
   # ---------------------------------------------------------------------------
   gluetun:
     image: qmcgaw/gluetun:latest
@@ -206,9 +233,28 @@ services:
       #
       # If a port ever genuinely needs opening from the LAN side, the correct
       # knob is FIREWALL_INPUT_PORTS.
+      #
+      # HTTP proxy for the five proxied apps (see the header above). Listens on
+      # :8888 on every bridge gluetun is attached to — downloaders and egress —
+      # and is deliberately NOT in `ports:` below: published, it would be an
+      # open Mullvad proxy for anything that can reach the host. No
+      # HTTPPROXY_USER/PASSWORD: the *arrs would take them, but the credential
+      # would sit in three databases and two app-owned files to keep five
+      # containers that are already trusted with the media library from using
+      # a proxy. Network membership is the access control, as with Ollama.
+      - HTTPPROXY=on
+      # Don't add Via / X-Forwarded-For style headers naming the proxy hop.
+      - HTTPPROXY_STEALTH=on
+      # The control server (default :8000 on every interface) can stop the VPN
+      # and read its settings. The audit flagged it as reachable from
+      # downloaders; the egress network would have extended that reach to
+      # bazarr and seerr. Nothing in this stack calls it — the healthcheck
+      # uses :9999 — so bind it to gluetun's own loopback.
+      - HTTP_CONTROL_SERVER_ADDRESS=127.0.0.1:8000
       - TZ=${TZ}
     networks:
       - downloaders
+      - egress
     ports:
       # SAB and Prowlarr are owned by gluetun's netns; their UIs are
       # published only on host loopback. These publishes are what
@@ -555,6 +601,9 @@ services:
       # host LAN IP and bounce through the published port — works, but
       # routes traffic out of the bridge and back in for no reason.
       - automation
+      # Only for gluetun:8888 (Settings → Network → Proxy). Internal network,
+      # no route out. See the `egress` network above.
+      - egress
     environment:
       - TZ=${TZ}
     volumes:
@@ -674,6 +723,9 @@ services:
       - frontend
       # bazarr talks to sonarr/radarr which are dual-homed on automation.
       - automation
+      # Only for gluetun:8888 (Settings → General → Proxy). Internal network,
+      # no route out. See the `egress` network above.
+      - egress
     environment:
       - PUID=${PUID}
       - PGID=${PGID}

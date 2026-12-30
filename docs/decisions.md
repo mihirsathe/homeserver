@@ -102,6 +102,34 @@ SSL over Usenet encrypts **content**, not metadata. The ISP still sees a sustain
 
 This reverses an earlier position in this file that called Gluetun "unnecessary for Usenet (already SSL-encrypted)." That framing conflated confidentiality with traffic analysis; both matter here.
 
+### The *arrs, Bazarr and Seerr exit through Gluetun's HTTP proxy — and it is not a kill-switch
+
+SAB and Prowlarr were the only things leaving via Mullvad. Radarr, Sonarr, Lidarr, Bazarr and Seerr made every metadata lookup, list sync, subtitle download and update check from the home IP — a steady, attributable record of what this box is interested in, sent to TMDB, TheTVDB, MusicBrainz, the subtitle providers and each app's update server.
+
+Gluetun's built-in HTTP proxy is now on (`HTTPPROXY=on`, `:8888`, never published on the host) and those five apps are configured to use it. Where each setting lives decided how it is applied:
+
+| App | Setting lives in | Applied by |
+|-----|------------------|------------|
+| Radarr, Sonarr, Lidarr | the app's **database**, via `/api/…/config/host` — *not* `config.xml`, which holds only port, API key, auth and UrlBase | `bootstrap.py` (`--only egress` to run just this step) |
+| Bazarr | `appdata/bazarr/config/config.yaml`, app-owned | by hand: Settings → General → Proxy |
+| Seerr | `appdata/seerr/settings.json`, app-owned, read at start | by hand: Settings → Network → Proxy, then restart |
+
+Bazarr and Seerr are not on `downloaders` and were not added to it. They reach the proxy over `egress`, an `internal: true` bridge holding only those two and Gluetun: it carries no route out, so it can only be a path *to* the proxy and cannot change any container's default gateway. Gluetun's control server is bound to its own loopback in the same change, so the new network does not hand Bazarr and Seerr the `:8000` the audit flagged.
+
+**Limits — read these before trusting it.**
+
+- **This is not a kill-switch.** SAB and Prowlarr live in Gluetun's network namespace and physically cannot bypass the tunnel. These five keep their own bridges and have an application setting. If Gluetun is down their outbound requests fail, which is the safe direction — but if a proxy setting is cleared (a restored backup, a reset, a careless click) the app goes back to the home IP and keeps working, so nothing looks wrong. `verify-stack.sh`'s **Egress** section is the only guard; it reads each app's stored setting.
+- **Some services rate-limit or block VPN addresses.** When a lookup starts failing with 403/429 or a CAPTCHA page, the fix is to add that one host to that app's bypass list, not to turn the proxy off.
+- **These apps' outbound calls now depend on Gluetun being healthy.** A Mullvad outage used to stop downloads; it now also stops metadata refreshes, list syncs, subtitle searches and Seerr's TMDB browsing. Local traffic — *arr ↔ SAB/Prowlarr, Seerr ↔ *arr, Seerr ↔ Plex — is bypassed and keeps working.
+
+**The bypass list is load-bearing, and it is not the same list in every app.** The *arrs reach SAB and Prowlarr at `gluetun:8080` / `gluetun:9696`; proxy that and grabs stop. The *arrs bypass any dot-less hostname on their own, which covers every container name. Seerr does **not**: its "bypass local addresses" matches private IPs and `localhost` only, so `radarr`, `sonarr` and — the one that is easy to miss — `*.plex.direct` (the name Seerr uses for Plex, which resolves to the LAN IP) must be listed explicitly or those calls are sent to Mullvad and die. `verify-stack.sh` checks every host in Seerr's settings against its filter.
+
+**Not proxied, on purpose:** Plex (needs the home IP for its port-forward), Tautulli, Profilarr, the `ai` / `finance` / `cloud` planes, and the host. Putting the whole host behind Mullvad would take Tailscale and Plex with it.
+
+**DNS.** Containers outside Gluetun resolve through Docker's embedded resolver, which forwards to the host's — the ISP's (75.75.75.75). A proxied request does not use it: the app hands the hostname to the proxy and Gluetun resolves it inside the tunnel. So the five apps' lookups stop appearing in the ISP's DNS as a side effect; everything not proxied still does. Left alone here.
+
+**Rejected:** moving the five into Gluetun's netns (`network_mode: service:gluetun`) would be a real kill-switch, but every UI port would have to be published by Gluetun, every inter-app hostname would become `gluetun`, and one tunnel flap would take seven services' UIs down instead of two.
+
 ### Admin ingress: Tailscale Services, no reverse proxy
 
 **Decided and implemented.** An earlier revision of this entry sequenced this

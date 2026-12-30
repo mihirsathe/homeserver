@@ -400,6 +400,24 @@ This is the kill-switch doing its job: Mullvad dropped, and gluetun's firewall h
 3. `docker compose up -d gluetun` — forces a clean reconnect.
 4. If Mullvad itself is having an incident (rare but not unprecedented), SAB / Prowlarr will stay offline until it recovers. That's intended behavior — nothing in this stack should ever egress on the home WAN IP for Usenet / indexer traffic.
 
+The *arrs, Bazarr and Seerr stay up through this, but their outbound calls go through Gluetun's proxy and fail with it — see the next section.
+
+---
+
+## Metadata, posters, subtitles or Seerr's Discover page stop loading
+
+Radarr/Sonarr/Lidarr show "Unable to connect to …" health warnings or refresh failures, Bazarr finds no subtitles and logs `ProxyError`, or Seerr's Discover page is empty — while the UIs themselves load fine and existing library items are untouched.
+
+These five apps send outbound HTTP through Gluetun's proxy (`gluetun:8888`). Run `bash scripts/verify-stack.sh` and read the **Egress** section first; it separates the cases below.
+
+1. **Everything external fails, in all five apps.** Gluetun is down or the proxy is off. `docker ps` — is `gluetun` healthy? `docker inspect gluetun | grep HTTPPROXY` — must show `HTTPPROXY=on`. Fix Gluetun (previous section). **Do not turn the proxy off in the apps to get lookups back** — that puts them on the home IP, and nothing will remind you to turn it back on.
+2. **One service fails, the rest work** (TMDB fine, one subtitle provider or one list returning 403 / 429 / a CAPTCHA page). That service is blocking or rate-limiting Mullvad's exit. Add that one hostname to that app's bypass list — *arr: Settings → General → Proxy → Ignored Addresses; Bazarr: Settings → General → Proxy → Ignored Addresses; Seerr: Settings → Network → Proxy Ignored Addresses (then restart Seerr). That host will see the home IP again; that is the trade. Switching `VPN_CITY` is the alternative when many services object to the same exit.
+3. **Grabs stop: "Unable to connect to SABnzbd" / all indexers unavailable in an *arr.** `gluetun` has fallen out of that *arr's bypass list, so its calls to SAB and Prowlarr are being proxied back to the proxy. `python3 scripts/bootstrap.py --only egress` rewrites the list.
+4. **Seerr can't reach Plex, Radarr or Sonarr, or Plex sign-in fails, right after enabling its proxy.** Its bypass filter is missing `radarr`, `sonarr` or `*.plex.direct` — Seerr's "bypass local addresses" covers private IPs only, not hostnames. Set **Proxy Ignored Addresses** to `radarr,sonarr,lidarr,plex,*.plex.direct` and restart Seerr.
+5. **Everything works but verify-stack says an app's proxy is NOT enabled.** That is the silent failure this check exists for: the setting was cleared and the app is on the home IP. *arrs: `python3 scripts/bootstrap.py --only egress`. Bazarr/Seerr: re-enter it ([deployment.md](deployment.md), Step 6, "Outbound proxy").
+
+`docker exec radarr curl ifconfig.me` is **not** a test of any of this — it ignores the app's proxy setting and always shows the home IP. `docker exec radarr curl -x http://gluetun:8888 https://am.i.mullvad.net/json` tests the path.
+
 ---
 
 ## A container keeps restarting
