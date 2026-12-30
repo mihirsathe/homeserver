@@ -338,6 +338,78 @@ def configure_egress(services: dict, lan_ip: str) -> None:
     print("    each UI — docs/deployment.md, Step 6, 'Outbound proxy'. verify-stack.sh checks all five.")
 
 
+# ---------------------------------------------------------------------------
+# Bazarr — its Sonarr / Radarr connections
+# ---------------------------------------------------------------------------
+BAZARR_URL = "http://localhost:6767"
+BAZARR_YAML = Path("/mnt/user/appdata/bazarr/config/config.yaml")
+
+
+def _bazarr_api_key() -> Optional[str]:
+    """Bazarr generates its own API key on first start and keeps it in its
+    app-owned config.yaml. Read with a regex rather than PyYAML, which is not
+    on a stock Unraid host."""
+    try:
+        text = BAZARR_YAML.read_text()
+    except OSError:
+        return None
+    m = re.search(r"^auth:\n((?:[ \t-].*\n)+)", text, re.M)
+    k = re.search(r"^\s+apikey:\s*['\"]?([0-9a-fA-F]{16,})", m.group(1), re.M) if m else None
+    return k.group(1) if k else None
+
+
+def configure_bazarr(env: dict) -> None:
+    """Connect Bazarr to Sonarr and Radarr through its settings API. Idempotent.
+
+    generate-configs.py writes configs/bazarr/config.ini with both connections
+    and compose bind-mounts it at /config/config.ini — and Bazarr has not read
+    that file since 1.4. It keeps its settings in /config/config/config.yaml
+    and only ever migrates an ini found INSIDE /config/config/. So the stack
+    came up "pre-wired" on paper while the live Bazarr sat at its defaults:
+    use_sonarr and use_radarr off, both hosts 127.0.0.1, no API keys, an empty
+    database, and a green healthcheck (the UI answers fine). It ran like that
+    from first deploy until 2026-12. The ini is left in place; this is what
+    actually wires it.
+
+    Subtitle PROVIDERS and the language profile are not set here: most
+    providers need an account, which is the owner's to create.
+    """
+    key = _bazarr_api_key()
+    if not key:
+        print(f"  ⚠ Bazarr: no API key in {BAZARR_YAML} — has it started once?")
+        return
+    headers = {"X-API-KEY": key}
+    want = {
+        "general": {"use_sonarr": True, "use_radarr": True},
+        "sonarr": {"ip": "sonarr", "port": 8989, "ssl": False,
+                   "apikey": require(env, "SONARR_API_KEY")},
+        "radarr": {"ip": "radarr", "port": 7878, "ssl": False,
+                   "apikey": require(env, "RADARR_API_KEY")},
+    }
+    # base_url is deliberately not managed: Bazarr normalises "/" to "" on
+    # save, so asserting either value makes every run look like a change, and
+    # both mean "the *arr serves at root".
+    r = requests.get(f"{BAZARR_URL}/api/system/settings", headers=headers, timeout=15)
+    r.raise_for_status()
+    have = r.json()
+    form = []
+    for section, values in want.items():
+        for name, value in values.items():
+            if (have.get(section) or {}).get(name) != value:
+                wire = str(value).lower() if isinstance(value, bool) else str(value)
+                form.append((f"settings-{section}-{name}", wire))
+    if not form:
+        print("  ✓ Bazarr: Sonarr + Radarr connections already set")
+        return
+    r = requests.post(f"{BAZARR_URL}/api/system/settings", headers=headers,
+                      data=form, timeout=30)
+    r.raise_for_status()
+    changed = ", ".join(sorted({k.split("-")[1] for k, _ in form}))
+    print(f"  ✓ Bazarr: connections written ({changed}) — it syncs series and movies on its own now")
+    print("  · Still by hand in Bazarr: Settings → Languages (a profile) and")
+    print("    Settings → Providers. Without both it lists media but fetches nothing.")
+
+
 def configure_arr(label: str, base: str, key: str, root_folder: str,
                   sabnzbd_category: str, sabnzbd_key: str,
                   extra_mm: Optional[dict] = None) -> None:
@@ -1043,10 +1115,11 @@ def _parse_args() -> argparse.Namespace:
     # that was seeded with the server's Plex token (troubleshooting.md, "The
     # Plex app says Server is Outdated").
     p.add_argument(
-        "--only", choices=["tautulli", "egress"],
+        "--only", choices=["tautulli", "egress", "bazarr"],
         help="Run a single step and exit. 'tautulli' (re)seeds Tautulli's Plex "
              "connection and mints it a token of its own. 'egress' points "
-             "Radarr, Sonarr and Lidarr at gluetun's HTTP proxy."
+             "Radarr, Sonarr and Lidarr at gluetun's HTTP proxy. 'bazarr' "
+             "connects Bazarr to Sonarr and Radarr."
     )
     return p.parse_args()
 
@@ -1075,6 +1148,11 @@ def main() -> None:
             print(f"  ⚠ Plex: could not connect: {e}")
             sys.exit(1)
         configure_tautulli(plex, plex_token)
+        return
+
+    if args.only == "bazarr":
+        print("\n=== Bazarr (only) ===\n")
+        configure_bazarr(env)
         return
 
     sabnzbd_key = require(env, "SABNZBD_API_KEY")
@@ -1123,6 +1201,13 @@ def main() -> None:
     # place before outbound HTTP is redirected.
     print("\n=== Egress ===\n")
     configure_egress(SERVICES, lan_ip)
+
+    print("\n=== Bazarr ===\n")
+    try:
+        wait_for(f"{BAZARR_URL}/", "bazarr", timeout=args.timeout)
+        configure_bazarr(env)
+    except Exception as e:
+        print(f"  ⚠ Bazarr: could not set its Sonarr/Radarr connections: {e}")
 
     # After the forced sync, confirm from the *arr side that what landed there
     # is actually usable. Prowlarr reporting a successful sync and the *arr

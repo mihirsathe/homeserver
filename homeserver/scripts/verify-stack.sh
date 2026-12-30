@@ -1122,6 +1122,59 @@ if [[ $QUICK -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+sec "Bazarr wiring"
+
+# Bazarr ran from first deploy until 2026-12 connected to nothing: the
+# generated config.ini that was supposed to wire it is a file Bazarr stopped
+# reading at 1.4, so the live app sat at its defaults (Sonarr and Radarr off,
+# no keys, empty database) behind a green healthcheck — its UI answers fine
+# with nothing in it. bootstrap.py --only bazarr is the real wiring; this asks
+# Bazarr itself whether it can see both *arrs.
+BAZARR_CFG=/mnt/user/appdata/bazarr/config/config.yaml
+if ! docker inspect bazarr >/dev/null 2>&1; then
+    warn "bazarr not deployed"
+else
+    bkey=$(python3 - "$BAZARR_CFG" <<'PY' 2>/dev/null
+import re, sys
+m = re.search(r"^auth:\n((?:[ \t-].*\n)+)", open(sys.argv[1]).read(), re.M)
+k = re.search(r"^\s+apikey:\s*['\"]?([0-9a-fA-F]{16,})", m.group(1), re.M) if m else None
+print(k.group(1) if k else "")
+PY
+)
+    if [[ -z "$bkey" ]]; then
+        warn "bazarr: no API key readable from $BAZARR_CFG — wiring unknown"
+    else
+        bz() { curl -fsS --max-time 10 -H "X-API-KEY: $bkey" "http://127.0.0.1:6767/api/system/$1" 2>/dev/null; }
+        verdict=$(bz settings | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print("unreadable"); sys.exit()
+bad=[]
+for app in ("sonarr","radarr"):
+    if not d.get("general",{}).get("use_"+app): bad.append(app+" disabled")
+    elif d.get(app,{}).get("ip")!=app: bad.append("%s host is %r" % (app,d.get(app,{}).get("ip")))
+    elif not d.get(app,{}).get("apikey"): bad.append(app+" has no API key")
+print("; ".join(bad) if bad else "ok")' 2>/dev/null)
+        case "$verdict" in
+            ok) ok "bazarr: Sonarr and Radarr connections configured" ;;
+            ''|unreadable) warn "bazarr: could not read its settings API — wiring unknown" ;;
+            *)  bad "bazarr: not wired ($verdict) — run: python3 scripts/bootstrap.py --only bazarr" ;;
+        esac
+        # Configured is not connected: the version strings are only non-empty
+        # when Bazarr actually reached each *arr with the stored key.
+        if [[ "$verdict" == ok ]]; then
+            vers=$(bz status | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)["data"]
+except Exception: sys.exit()
+print(" ".join(a for a in ("sonarr","radarr") if not str(d.get(a+"_version") or "").strip() or str(d.get(a+"_version")).lower()=="unknown"))' 2>/dev/null)
+            [[ -z "$vers" ]] && ok "bazarr: reaches both Sonarr and Radarr" \
+                || bad "bazarr: configured but cannot reach: $vers (wrong API key, or the *arr is down)"
+            bz health | grep -q 'languages profile' \
+                && warn "bazarr: no languages profile — it lists media but will never fetch a subtitle; Settings → Languages, then Settings → Providers"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 sec "Egress (Mullvad proxy)"
 
 # Radarr, Sonarr, Lidarr, Bazarr and Seerr send outbound HTTP through gluetun's
