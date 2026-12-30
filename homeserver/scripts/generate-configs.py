@@ -611,7 +611,13 @@ def write_arr_config(name: str, port: int, api_key: str):
        hidden from the UI dropdown to discourage exposing arrs to the open
        internet. AuthenticationRequired is ignored when method is None. -->
   <AuthenticationMethod>None</AuthenticationMethod>
-  <AuthenticationRequired>DisabledForLocalAddresses</AuthenticationRequired>
+  <!-- Enabled, not DisabledForLocalAddresses. Sonarr 4 and Lidarr 3 refuse
+       to save ANY host setting (API or UI) while this is not Enabled and
+       AllowedHosts is empty; that 400'd bootstrap.py's proxy step on both
+       (2026-12). "Local" also included every container on a shared bridge
+       and the host itself, so it was never much of a boundary. API-key
+       callers (Seerr, Bazarr, Prowlarr, the scripts) are unaffected. -->
+  <AuthenticationRequired>Enabled</AuthenticationRequired>
   <Branch>main</Branch>
   <LogLevel>info</LogLevel>
   <!-- UrlBase empty so each *arr serves at root. tailscale serve fronts them
