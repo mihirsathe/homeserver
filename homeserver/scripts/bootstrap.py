@@ -252,6 +252,92 @@ def await_command(base: str, key: str, cmd_id: Optional[int], label: str,
 # ---------------------------------------------------------------------------
 # Configure an *arr app: root folder + SABnzbd client + media management
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Egress — the *arrs' outbound HTTP via gluetun's proxy
+# ---------------------------------------------------------------------------
+EGRESS_PROXY_HOST = "gluetun"
+EGRESS_PROXY_PORT = 8888
+
+# Hosts that must NOT go through the proxy. The first entry is the one that
+# matters most: every *arr reaches SABnzbd and Prowlarr at gluetun:8080/:9696,
+# and a grab sent to the proxy to be forwarded to itself does not arrive.
+# The *arrs also bypass any dot-less hostname on their own
+# (proxyBypassLocalAddresses), which already covers every container name here —
+# the names are listed anyway so the setting says what it means and survives
+# someone unticking that box. *.plex.direct and the LAN IP are for a Plex
+# "Connect" notification, which addresses the server by one or the other.
+EGRESS_BYPASS = ["gluetun", "radarr", "sonarr", "lidarr", "bazarr", "seerr",
+                 "plex", "localhost", "127.0.0.1", "*.plex.direct"]
+
+
+def gluetun_proxy_enabled() -> Optional[bool]:
+    """True/False from the RUNNING gluetun container's environment; None if it
+    cannot be read. The compose file saying HTTPPROXY=on proves nothing until
+    gluetun has been recreated with it."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", "-f",
+             "{{range .Config.Env}}{{println .}}{{end}}", "gluetun"],
+            capture_output=True, text=True, timeout=15, check=True).stdout
+    except Exception:
+        return None
+    return any(line.strip().lower() == "httpproxy=on" for line in out.splitlines())
+
+
+def configure_arr_proxy(label: str, base: str, key: str, lan_ip: str) -> None:
+    """Point one *arr's outbound HTTP at gluetun's proxy. Idempotent.
+
+    This is here and not in generate-configs.py because the proxy settings are
+    NOT in config.xml. That file holds only what ConfigFileProvider owns (port,
+    API key, auth, UrlBase); proxy settings are rows in the app's own database,
+    reachable only through /config/host. Checked against Radarr 7.0, Sonarr 4.0
+    and Lidarr 3.1 — a <ProxyEnabled> written into config.xml is ignored.
+
+    Takes effect immediately; the *arrs read these per request, no restart.
+    """
+    api_ver = "v1" if label == "Lidarr" else "v3"
+    bypass = ",".join(EGRESS_BYPASS + ([lan_ip] if lan_ip else []))
+    want = {
+        "proxyEnabled": True,
+        "proxyType": "http",
+        "proxyHostname": EGRESS_PROXY_HOST,
+        "proxyPort": EGRESS_PROXY_PORT,
+        "proxyBypassFilter": bypass,
+        "proxyBypassLocalAddresses": True,
+    }
+    host = arr_get(base, key, f"/api/{api_ver}/config/host")
+    if not reconcile_fields(host, top_level=want):
+        print(f"  ✓ {label}: outbound proxy already {EGRESS_PROXY_HOST}:{EGRESS_PROXY_PORT}")
+        return
+    arr_put(base, key, f"/api/{api_ver}/config/host/{host['id']}", host)
+    print(f"  ✓ {label}: outbound proxy set to {EGRESS_PROXY_HOST}:{EGRESS_PROXY_PORT}")
+
+
+def configure_egress(services: dict, lan_ip: str) -> None:
+    """Apply the proxy setting to Radarr, Sonarr and Lidarr — but only once the
+    proxy is actually there. Enabling it against a gluetun that is not serving
+    :8888 does not fall back to direct: every metadata lookup, list sync and
+    update check in the *arr starts failing instead. So a bootstrap run that
+    happens before gluetun has been recreated with HTTPPROXY=on leaves the
+    *arrs alone and says so."""
+    state = gluetun_proxy_enabled()
+    if state is not True:
+        why = ("could not inspect the gluetun container" if state is None
+               else "the running gluetun does not have HTTPPROXY=on")
+        print(f"  ⚠ Skipped — {why}.")
+        print("    Recreate it from the current compose file, then run:")
+        print("      python3 scripts/bootstrap.py --only egress")
+        return
+    for name in ("radarr", "sonarr", "lidarr"):
+        url, key = services[name]
+        try:
+            configure_arr_proxy(name.capitalize(), url, key, lan_ip)
+        except Exception as e:
+            print(f"  ⚠ {name}: could not set the outbound proxy: {e}")
+    print("  · Bazarr and Seerr keep their proxy in app-owned files; set it in")
+    print("    each UI — docs/deployment.md, Step 6, 'Outbound proxy'. verify-stack.sh checks all five.")
+
+
 def configure_arr(label: str, base: str, key: str, root_folder: str,
                   sabnzbd_category: str, sabnzbd_key: str,
                   extra_mm: Optional[dict] = None) -> None:
@@ -957,9 +1043,10 @@ def _parse_args() -> argparse.Namespace:
     # that was seeded with the server's Plex token (troubleshooting.md, "The
     # Plex app says Server is Outdated").
     p.add_argument(
-        "--only", choices=["tautulli"],
+        "--only", choices=["tautulli", "egress"],
         help="Run a single step and exit. 'tautulli' (re)seeds Tautulli's Plex "
-             "connection and mints it a token of its own."
+             "connection and mints it a token of its own. 'egress' points "
+             "Radarr, Sonarr and Lidarr at gluetun's HTTP proxy."
     )
     return p.parse_args()
 
@@ -1002,6 +1089,11 @@ def main() -> None:
         "prowlarr": ("http://localhost:9696",   require(env, "PROWLARR_API_KEY")),
     }
 
+    if args.only == "egress":
+        print("\n=== Egress (only) ===\n")
+        configure_egress(SERVICES, lan_ip)
+        return
+
     print("\n=== Waiting for services ===\n")
     wait_for("http://localhost:8080/api?mode=version", "sabnzbd",
              timeout=args.timeout)
@@ -1026,6 +1118,11 @@ def main() -> None:
     print("\n=== Prowlarr ===\n")
     url, key = SERVICES["prowlarr"]
     configure_prowlarr(url, key, env)
+
+    # After Prowlarr, so a first boot has its download client and indexers in
+    # place before outbound HTTP is redirected.
+    print("\n=== Egress ===\n")
+    configure_egress(SERVICES, lan_ip)
 
     # After the forced sync, confirm from the *arr side that what landed there
     # is actually usable. Prowlarr reporting a successful sync and the *arr

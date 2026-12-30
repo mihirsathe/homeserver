@@ -271,7 +271,7 @@ Tailscale-side outages (rare) resolve without intervention. During an outage you
 
 ## Gluetun tunnel down (SAB + Prowlarr offline)
 
-**Symptom**: SAB UI (`svc:sab`) and Prowlarr UI (`svc:prowlarr`) hang or refuse. `docker compose ps` shows `gluetun` `unhealthy`. Radarr/Sonarr can't queue new grabs.
+**Symptom**: SAB UI (`svc:sab`) and Prowlarr UI (`svc:prowlarr`) hang or refuse. `docker compose ps` shows `gluetun` `unhealthy`. Radarr/Sonarr can't queue new grabs. Metadata refreshes, subtitle searches and Seerr's Discover page fail too — the *arrs, Bazarr and Seerr send outbound HTTP through Gluetun's proxy. Their UIs and the existing library keep working. Don't disable the proxy in those apps to get lookups back; they would silently stay on the home IP afterwards.
 
 This is the kill-switch: Mullvad dropped, and gluetun's firewall is blocking all egress from containers sharing Gluetun's netns. **Never disable the kill-switch to unstick this** — that's the whole point of the setup.
 

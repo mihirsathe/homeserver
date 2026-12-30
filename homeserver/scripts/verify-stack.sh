@@ -1122,6 +1122,186 @@ if [[ $QUICK -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+sec "Egress (Mullvad proxy)"
+
+# Radarr, Sonarr, Lidarr, Bazarr and Seerr send outbound HTTP through gluetun's
+# proxy so lookups leave from Mullvad, not the home IP. Unlike SAB and
+# Prowlarr — which live in gluetun's netns and cannot bypass it — this is one
+# application setting per app, and a cleared setting fails OPEN: the app goes
+# straight back to the home IP and keeps working, so nothing else in this file
+# would notice. These checks are the only guard there is.
+#
+# What is asserted is each app's STORED setting, not `docker exec <app> curl
+# ifconfig.me`. That curl ignores the app's proxy setting and reports the home
+# IP whether the change works or not. The through-proxy probes further down do
+# use the app's container, but only to prove the network path to the proxy
+# exists and exits via Mullvad — they pass with the app setting cleared.
+EGRESS_HOST=gluetun; EGRESS_PORT=8888
+
+if ! docker inspect gluetun >/dev/null 2>&1; then
+    warn "gluetun not deployed — egress proxy checks skipped"
+else
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' gluetun 2>/dev/null \
+        | grep -qix 'HTTPPROXY=on' \
+        && ok "gluetun: HTTP proxy enabled (HTTPPROXY=on)" \
+        || bad "gluetun: HTTP proxy is OFF in the running container — recreate it from the current compose file (takes SAB + Prowlarr down for the restart)"
+
+    docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' gluetun 2>/dev/null \
+        | grep -qx egress \
+        && ok "gluetun: attached to the egress network (bazarr/seerr path to the proxy)" \
+        || bad "gluetun: not on the egress network — bazarr and seerr cannot reach the proxy"
+
+    # Published, :8888 would be an open Mullvad proxy for anything that can
+    # reach the host.
+    docker port gluetun 2>/dev/null | grep -q "^$EGRESS_PORT/" \
+        && bad "gluetun: proxy port $EGRESS_PORT is published on the host — remove it from ports:" \
+        || ok "gluetun: proxy port $EGRESS_PORT not published on the host"
+
+    # The *arrs keep proxy settings in their database, exposed at /config/host.
+    for spec in radarr:7878:v3 sonarr:8989:v3 lidarr:8686:v1; do
+        IFS=: read -r app port ver <<<"$spec"
+        docker inspect "$app" >/dev/null 2>&1 || { warn "$app not deployed — proxy check skipped"; continue; }
+        key=$(akey "$(tr '[:lower:]' '[:upper:]' <<<"$app")_API_KEY")
+        verdict=$(curl -fsS --max-time 8 -H "X-Api-Key: $key" \
+            "http://127.0.0.1:$port/api/$ver/config/host" 2>/dev/null \
+            | python3 -c 'import json,sys
+host,port=sys.argv[1],int(sys.argv[2])
+try: d=json.load(sys.stdin)
+except Exception: print("unreadable"); sys.exit()
+if not d.get("proxyEnabled"): print("off"); sys.exit()
+if (d.get("proxyType"),d.get("proxyHostname"),d.get("proxyPort"))!=("http",host,port):
+    print("wrong %s://%s:%s" % (d.get("proxyType"),d.get("proxyHostname"),d.get("proxyPort"))); sys.exit()
+byp=[b.strip() for b in (d.get("proxyBypassFilter") or "").split(",")]
+print("ok" if "gluetun" in byp or d.get("proxyBypassLocalAddresses") else "nobypass")' \
+            "$EGRESS_HOST" "$EGRESS_PORT" 2>/dev/null)
+        case "$verdict" in
+            ok)       ok  "$app: outbound proxy is $EGRESS_HOST:$EGRESS_PORT" ;;
+            off)      bad "$app: outbound proxy is NOT enabled — it is using the home IP; run: python3 scripts/bootstrap.py --only egress" ;;
+            wrong*)   bad "$app: outbound proxy points at ${verdict#wrong } instead of http://$EGRESS_HOST:$EGRESS_PORT — run: python3 scripts/bootstrap.py --only egress" ;;
+            nobypass) bad "$app: proxy is on but 'gluetun' is not bypassed — grabs to SAB/Prowlarr are being sent through the proxy; run: python3 scripts/bootstrap.py --only egress" ;;
+            *)        warn "$app: could not read /config/host — proxy setting unknown" ;;
+        esac
+    done
+
+    # Bazarr: app-owned config.yaml, set in its UI (deployment.md, Step 6).
+    BAZARR_YAML=/mnt/user/appdata/bazarr/config/config.yaml
+    if ! docker inspect bazarr >/dev/null 2>&1; then
+        warn "bazarr not deployed — proxy check skipped"
+    elif [[ ! -r $BAZARR_YAML ]]; then
+        warn "bazarr: $BAZARR_YAML not readable — proxy setting unknown"
+    else
+        verdict=$(python3 - "$BAZARR_YAML" "$EGRESS_HOST" "$EGRESS_PORT" <<'PY' 2>/dev/null
+import re, sys
+path, host, port = sys.argv[1:]
+m = re.search(r"^proxy:\n((?:[ \t-].*\n)+)", open(path).read(), re.M)
+if not m:
+    print("off"); sys.exit()
+body = m.group(1)
+def val(k):
+    v = re.search(rf"^\s+{k}:\s*(.*)$", body, re.M)
+    return v.group(1).strip().strip("'\"") if v else ""
+typ, url, prt = val("type"), val("url"), val("port")
+if typ in ("", "null", "None", "~"):
+    print("off"); sys.exit()
+if (typ, url, prt) != ("http", host, port):
+    print(f"wrong {typ}://{url}:{prt}"); sys.exit()
+excl = re.findall(r"^\s+-\s*(\S+)\s*$", body, re.M)
+missing = [h for h in ("sonarr", "radarr") if h not in excl]
+print("noexclude " + ",".join(missing) if missing else "ok")
+PY
+)
+        case "$verdict" in
+            ok)         ok   "bazarr: outbound proxy is $EGRESS_HOST:$EGRESS_PORT" ;;
+            off)        bad  "bazarr: outbound proxy is NOT set — it is using the home IP; Settings → General → Proxy (deployment.md Step 6)" ;;
+            wrong*)     bad  "bazarr: outbound proxy points at ${verdict#wrong } instead of http://$EGRESS_HOST:$EGRESS_PORT" ;;
+            noexclude*) warn "bazarr: proxy is on but ${verdict#noexclude } missing from its Ignored Addresses — its Sonarr/Radarr calls would go through the proxy and fail" ;;
+            *)          warn "bazarr: could not parse the proxy section of config.yaml" ;;
+        esac
+    fi
+
+    # Seerr: settings.json, set in its UI, applied only at container start.
+    # Its "bypass local addresses" matches private IPs and localhost ONLY — not
+    # dot-less container names, and not the *.plex.direct name it uses for
+    # Plex — so every internal host it calls has to be in the bypass filter or
+    # that call is sent to Mullvad and dies there.
+    if ! docker inspect seerr >/dev/null 2>&1; then
+        warn "seerr not deployed — proxy check skipped"
+    elif [[ ! -r $SEERR_SETTINGS ]]; then
+        warn "seerr: $SEERR_SETTINGS not readable — proxy setting unknown"
+    else
+        verdict=$(python3 - "$SEERR_SETTINGS" "$EGRESS_HOST" "$EGRESS_PORT" <<'PY' 2>/dev/null
+import json, re, sys
+path, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+d = json.load(open(path))
+p = (d.get("network") or {}).get("proxy") or {}
+if not p.get("enabled"):
+    print("off"); sys.exit()
+if (p.get("hostname"), p.get("port"), bool(p.get("useSsl"))) != (host, port, False):
+    print(f"wrong {p.get('hostname')}:{p.get('port')}"); sys.exit()
+filt = [f.strip() for f in (p.get("bypassFilter") or "").split(",") if f.strip()]
+def local(h):
+    return h in ("localhost", "127.0.0.1", "::1") or \
+        re.match(r"^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)", h)
+def skipped(h):
+    if p.get("bypassLocalAddresses") and local(h):
+        return True
+    return any(h.endswith(f[1:]) if f.startswith("*") else h == f for f in filt)
+hosts = [(d.get("plex") or {}).get("ip")]
+for k in ("radarr", "sonarr"):
+    hosts += [s.get("hostname") for s in d.get(k) or []]
+leak = sorted({h for h in hosts if h and not skipped(h)})
+print("nobypass " + ",".join(leak) if leak else "ok")
+PY
+)
+        case "$verdict" in
+            ok)        ok  "seerr: outbound proxy is $EGRESS_HOST:$EGRESS_PORT, internal hosts bypassed" ;;
+            off)       bad "seerr: outbound proxy is NOT enabled — it is using the home IP; Settings → Network → Proxy, then restart seerr (deployment.md Step 6)" ;;
+            wrong*)    bad "seerr: outbound proxy points at ${verdict#wrong } instead of $EGRESS_HOST:$EGRESS_PORT" ;;
+            nobypass*) bad "seerr: proxy is on but these internal hosts are not in its bypass filter: ${verdict#nobypass } — those calls go to Mullvad and fail" ;;
+            *)         warn "seerr: could not parse the proxy settings in settings.json" ;;
+        esac
+    fi
+
+    # The path itself: from each app's own container, through the proxy, out
+    # via Mullvad. Proves the app can reach gluetun:8888 on its network and
+    # that what comes out the far side is a Mullvad exit.
+    if [[ $QUICK -eq 0 ]]; then
+        home_ip=$(curl -fsS --max-time 8 https://ipinfo.io/ip 2>/dev/null | tr -d '\r\n')
+        for app in radarr sonarr lidarr bazarr seerr; do
+            docker inspect "$app" >/dev/null 2>&1 || continue
+            if [[ $app == seerr ]]; then
+                # The seerr image has BusyBox wget only: no curl, no `-e`, and
+                # no HTTPS-through-a-proxy. So plain HTTP via the http_proxy
+                # variable, and the answer is compared to the home IP instead
+                # of asking Mullvad.
+                exit_ip=$(docker exec -e "http_proxy=http://$EGRESS_HOST:$EGRESS_PORT" seerr \
+                    wget -qO- -T 10 http://ipinfo.io/ip 2>/dev/null | tr -d '\r\n')
+                if [[ -z "$exit_ip" ]]; then
+                    bad "seerr → $EGRESS_HOST:$EGRESS_PORT: no answer through the proxy (proxy off, gluetun down, or seerr not on the egress network)"
+                elif [[ -z "$home_ip" ]]; then
+                    warn "seerr → $EGRESS_HOST:$EGRESS_PORT answered ($exit_ip) but the home IP could not be fetched to compare"
+                elif [[ "$exit_ip" != "$home_ip" ]]; then
+                    ok "seerr → $EGRESS_HOST:$EGRESS_PORT exits at $exit_ip, not the home IP"
+                else
+                    bad "seerr → $EGRESS_HOST:$EGRESS_PORT exits at the HOME IP"
+                fi
+                continue
+            fi
+            body=$(docker exec "$app" curl -fsS --max-time 10 \
+                -x "http://$EGRESS_HOST:$EGRESS_PORT" \
+                https://am.i.mullvad.net/json 2>/dev/null)
+            if [[ -z "$body" ]]; then
+                bad "$app → $EGRESS_HOST:$EGRESS_PORT: no answer through the proxy (proxy off, gluetun down, or $app not on a network with gluetun)"
+            elif grep -q '"mullvad_exit_ip": *true' <<<"$body"; then
+                ok "$app → $EGRESS_HOST:$EGRESS_PORT exits via Mullvad"
+            else
+                bad "$app → $EGRESS_HOST:$EGRESS_PORT answered, but the exit is NOT a Mullvad IP"
+            fi
+        done
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 sec "Emergency path"
 
 # Deliberately last, and deliberately not behind anything: this is what you
